@@ -76,7 +76,7 @@ static bool asb_primary_format_mod_supported(struct drm_plane *plane,
  * -------------------------------------------------------------------------- */
 
 static int asb_primary_atomic_check(struct drm_plane *plane,
-                                    struct drm_atomic_state *state)
+                                    asb_drm_atomic_state_t *state)
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state  *crtc_state;
@@ -95,7 +95,7 @@ static int asb_primary_atomic_check(struct drm_plane *plane,
 }
 
 static void asb_primary_atomic_update(struct drm_plane *plane,
-                                      struct drm_atomic_state *state)
+                                      asb_drm_atomic_state_t *state)
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct asb_device *asb = to_asb(plane->dev);
@@ -135,7 +135,7 @@ static const struct drm_plane_funcs asb_primary_funcs = {
  * -------------------------------------------------------------------------- */
 
 static int asb_cursor_atomic_check(struct drm_plane *plane,
-                                   struct drm_atomic_state *state)
+                                   asb_drm_atomic_state_t *state)
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_framebuffer *fb = new_state->fb;
@@ -165,7 +165,7 @@ static int asb_cursor_atomic_check(struct drm_plane *plane,
 }
 
 static void asb_cursor_atomic_update(struct drm_plane *plane,
-                                     struct drm_atomic_state *state)
+                                     asb_drm_atomic_state_t *state)
 {
 	/* The plane state already carries fb + crtc_x + crtc_y. The daemon
 	 * reads those via drmModeGetPlane on the next vblank — no driver

@@ -351,8 +351,8 @@ static void build_vm_json(JsonBuilder *jb, int i)
     asb_resource_id_format_w(v->unique_id,v->is_template,id);
     jb_string(jb, L"id", id);
     jb_string(jb, L"name", v->name);
-    jb_string(jb, L"osType", asb_api_guest_os_type(v->os_type));
-    jb_string(jb, L"osName", asb_api_guest_os_name(v->os_type));
+    jb_string(jb, L"osType", asb_api_guest_os_type(v->linux_distro[0] ? v->linux_distro : v->os_type));
+    jb_string(jb, L"osName", asb_api_guest_os_name(v->linux_distro[0] ? v->linux_distro : v->os_type));
     asb_vm_disk_directory(asb_vm_get(i), disk_directory, MAX_PATH);
     jb_string(jb, L"diskDirectory", disk_directory);
     jb_bool(jb, L"running", v->running);

@@ -61,8 +61,8 @@ static const GUID GUID_LINUX_FS = {
 
 /* Find the volume corresponding to a given partition on a given disk.
  * Polls up to ~10 s waiting for the volume manager to publish it. */
-static BOOL u_find_partition_volume(DWORD disk_number, uint64_t partition_offset,
-                                    wchar_t *out_vol, size_t out_cap)
+BOOL u_find_partition_volume(DWORD disk_number, uint64_t partition_offset,
+                             wchar_t *out_vol, size_t out_cap)
 {
     for (int attempt = 0; attempt < 50; attempt++) {
         wchar_t vol[64];
@@ -108,12 +108,7 @@ static BOOL u_find_partition_volume(DWORD disk_number, uint64_t partition_offset
  *  Linux root (ext4) after ESP, to (disk_end - 1 MiB).
  * ====================================================================== */
 
-typedef struct {
-    uint64_t esp_offset;       /* bytes */
-    uint64_t esp_length;       /* bytes */
-    uint64_t root_offset;      /* bytes */
-    uint64_t root_length;      /* bytes */
-} linux_gpt_layout_t;
+/* GPT layout struct defined in ubuntu_vhdx.h. */
 
 /* Write a protective-MBR + primary/backup GPT for the Gen2 VHDX.
  * Notable correctness points (each was a boot-breaker if wrong):
@@ -126,10 +121,10 @@ typedef struct {
  *      rescan that LOCKS the disk and silently breaks subsequent
  *      WriteFile to the physical disk handle — that was the root cause
  *      of the "non-bootable VHDX" we were debugging.) */
-static BOOL apply_linux_gpt_layout(HANDLE disk_handle,
-                                    uint64_t total_bytes,
-                                    uint64_t esp_size_bytes,
-                                    linux_gpt_layout_t *out_layout)
+BOOL apply_linux_gpt_layout(HANDLE disk_handle,
+                            uint64_t total_bytes,
+                            uint64_t esp_size_bytes,
+                            linux_gpt_layout_t *out_layout)
 {
     DWORD bytes;
     const uint64_t SECTOR_BYTES = 512ULL;

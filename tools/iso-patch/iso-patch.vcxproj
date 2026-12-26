@@ -164,6 +164,7 @@
     <ClCompile Include="windows_media.c" />
     <ClCompile Include="..\..\src\core\api_json.c" />
     <ClCompile Include="ubuntu_vhdx.c" />
+    <ClCompile Include="arch_vhdx.c" />
     <ClCompile Include="ubuntu_media.c" />
     <ClCompile Include="ubuntu_archive.c" />
     <ClCompile Include="ubuntu_root.c" />
@@ -202,6 +203,7 @@
     <ClInclude Include="ubuntu_root.h" />
     <ClInclude Include="target_arch.h" />
     <ClInclude Include="ubuntu_vhdx.h" />
+    <ClInclude Include="arch_vhdx.h" />
     <ClInclude Include="prefetch_build_deps.h" />
     <ClInclude Include="prefetch_wsl_deps.h" />
     <ClInclude Include="prefetch_repo.h" />

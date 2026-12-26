@@ -984,7 +984,7 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
     wchar_t res_esc[MAX_PATH * 2];
     wchar_t vmgs_esc[MAX_PATH * 2];
     wchar_t vmrs_esc[MAX_PATH * 2];
-    wchar_t res_section[512];
+    wchar_t res_section[1280];
     wchar_t net_section[512];
     wchar_t secureboot_section[512];
     wchar_t nested_section[128];
@@ -1007,11 +1007,18 @@ BOOL hcs_build_vm_json(const VmConfig *config, const wchar_t *endpoint_guid,
 
     escape_json_path(config->vhdx_path, vhdx_esc, MAX_PATH * 2);
 
-    /* Optional resources ISO at SCSI slot 2 (autounattend + agent + helpers) */
+    /* Optional distro ISO at SCSI slot 1 (Arch/Omarchy live bootstrap) and
+       resources ISO at SCSI slot 2 (autounattend / cidata + agent + helpers). */
     res_section[0] = L'\0';
+    if (config->install_iso_path[0] != L'\0') {
+        escape_json_path(config->install_iso_path, res_esc, MAX_PATH * 2);
+        swprintf_s(res_section, ARRAYSIZE(res_section),
+            L",\"1\":{\"Type\":\"Iso\",\"Path\":\"%s\"}", res_esc);
+    }
     if (config->resources_iso_path[0] != L'\0') {
+        size_t used = wcslen(res_section);
         escape_json_path(config->resources_iso_path, res_esc, MAX_PATH * 2);
-        swprintf_s(res_section, 512,
+        swprintf_s(res_section + used, ARRAYSIZE(res_section) - used,
             L",\"2\":{\"Type\":\"Iso\",\"Path\":\"%s\"}", res_esc);
     }
 
@@ -1289,6 +1296,8 @@ HRESULT hcs_create_vm(const VmConfig *config, VmInstance *instance)
             if (FAILED(grant_hr))
                 ui_log(L"Warning: GrantVmAccess retry on VHDX failed (0x%08X)", grant_hr);
         }
+        if (config->install_iso_path[0] != L'\0')
+            pfnGrantAccess(config->name, config->install_iso_path);
         if (config->resources_iso_path[0] != L'\0')
             pfnGrantAccess(config->name, config->resources_iso_path);
     }
@@ -1381,6 +1390,8 @@ HRESULT hcs_create_vm_with_endpoint(const VmConfig *config, const wchar_t *endpo
             if (FAILED(grant_hr))
                 ui_log(L"Warning: GrantVmAccess retry on VHDX failed (0x%08X)", grant_hr);
         }
+        if (config->install_iso_path[0] != L'\0')
+            pfnGrantAccess(config->name, config->install_iso_path);
         if (config->resources_iso_path[0] != L'\0')
             pfnGrantAccess(config->name, config->resources_iso_path);
     }

@@ -31,6 +31,7 @@ typedef void *HCS_OPERATION;
 typedef struct {
     wchar_t name[256];
     wchar_t os_type[32];          /* L"Windows" or L"Linux" */
+    wchar_t linux_distro[32];     /* L"ubuntu2604lts", L"omarchy", or empty */
     wchar_t image_path[MAX_PATH]; /* ISO path */
     wchar_t vhdx_path[MAX_PATH];  /* will be created if doesn't exist */
     DWORD   ram_mb;
@@ -42,6 +43,7 @@ typedef struct {
     wchar_t mac_address[18];
     wchar_t admin_user[128];      /* Guest local admin username */
     wchar_t admin_pass[256];      /* Guest local admin password */
+    wchar_t install_iso_path[MAX_PATH];   /* Optional distro ISO at SCSI slot 1 (Arch/Omarchy bootstrap) */
     wchar_t resources_iso_path[MAX_PATH]; /* ISO with autounattend + agent + helpers */
     GpuDriverShareList gpu_shares;         /* Plan9 shares for GPU driver files */
     BOOL    is_template;              /* TRUE = template creation (no GPU/network) */
@@ -56,6 +58,7 @@ typedef struct {
     HCS_SYSTEM  handle;
     wchar_t     name[256];
     wchar_t     os_type[32];
+    wchar_t     linux_distro[32];
     wchar_t     vhdx_path[MAX_PATH];
     wchar_t     image_path[MAX_PATH];
     DWORD       ram_mb;
@@ -70,6 +73,7 @@ typedef struct {
     GUID        network_id;
     GUID        endpoint_id;
     GUID        runtime_id;           /* VM RuntimeId for AF_HYPERV connections */
+    wchar_t     install_iso_path[MAX_PATH];
     wchar_t     resources_iso_path[MAX_PATH];
     BOOL        running;
     BOOL        starting;

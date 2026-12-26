@@ -1715,3 +1715,8 @@ void stage_linux_agent_and_extras(const wchar_t *staging,
     }
     ui_log(L"Staging Linux extras: prefetches populated %s\\extras", staging);
 }
+
+HRESULT iso_create_linux_seed(const wchar_t *iso_path, const wchar_t *staging_dir)
+{
+    return create_iso_from_dir(iso_path, staging_dir, L"cidata");
+}

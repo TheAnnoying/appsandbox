@@ -24,26 +24,29 @@
  * -------------------------------------------------------------------------- */
 
 static void asb_crtc_atomic_enable(struct drm_crtc *crtc,
-                                   struct drm_atomic_state *state)
+                                   asb_drm_atomic_state_t *state)
 {
+	(void)state;
 	drm_crtc_vblank_on(crtc);
 }
 
 static void asb_crtc_atomic_disable(struct drm_crtc *crtc,
-                                    struct drm_atomic_state *state)
+                                    asb_drm_atomic_state_t *state)
 {
 	struct asb_device *asb = crtc_to_asb(crtc);
 
+	(void)state;
 	drm_crtc_vblank_off(crtc);
 	asb_gpu_update(asb, NULL, NULL);
 }
 
 static void asb_crtc_atomic_flush(struct drm_crtc *crtc,
-                                  struct drm_atomic_state *state)
+                                  asb_drm_atomic_state_t *state)
 {
 	struct drm_pending_vblank_event *event = crtc->state->event;
 	unsigned long flags;
 
+	(void)state;
 	if (!event)
 		return;
 

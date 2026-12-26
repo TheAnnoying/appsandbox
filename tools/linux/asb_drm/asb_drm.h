@@ -18,6 +18,7 @@
 
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/version.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_crtc.h>
@@ -25,6 +26,14 @@
 #include <drm/drm_connector.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_writeback.h>
+
+/* Linux 7.3 renamed struct drm_atomic_state to struct drm_atomic_commit in
+ * DRM atomic helper callbacks and helpers. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+typedef struct drm_atomic_commit asb_drm_atomic_state_t;
+#else
+typedef struct drm_atomic_state asb_drm_atomic_state_t;
+#endif
 
 /* --------------------------------------------------------------------------
  * Tunables. Module params override these at load time where applicable.

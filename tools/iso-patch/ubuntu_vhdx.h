@@ -12,6 +12,21 @@
 #define UBUNTU_VHDX_H
 
 #include <windows.h>
+#include <stdint.h>
+
+typedef struct {
+    uint64_t esp_offset;       /* bytes */
+    uint64_t esp_length;       /* bytes */
+    uint64_t root_offset;      /* bytes */
+    uint64_t root_length;      /* bytes */
+} linux_gpt_layout_t;
+
+BOOL u_find_partition_volume(DWORD disk_number, uint64_t partition_offset,
+                             wchar_t *out_vol, size_t out_cap);
+BOOL apply_linux_gpt_layout(HANDLE disk_handle,
+                            uint64_t total_bytes,
+                            uint64_t esp_size_bytes,
+                            linux_gpt_layout_t *out_layout);
 
 /* iso_path        : path to ubuntu-XX.XX-desktop-<arch>.iso (amd64 or arm64)
  * vhdx_path       : output VHDX (overwritten if exists)

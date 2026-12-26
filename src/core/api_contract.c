@@ -542,7 +542,7 @@ const char *asb_api_capabilities_json(int windows_host)
 {
     return windows_host?
         "{\"snapshots\":true,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":true,\"diskResize\":true,\"fileTransfers\":true,"
-        "\"guestOs\":[\"windows11\",\"ubuntu2604lts\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\"},"
+        "\"guestOs\":[\"windows11\",\"ubuntu2604lts\",\"omarchy\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\",\"omarchy\":\"Omarchy\"},"
         "\"templateGuestOs\":[\"windows11\"],\"networkModes\":[0,1,2,3]}":
         "{\"snapshots\":false,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":false,\"diskResize\":true,\"fileTransfers\":true,"
         "\"guestOs\":[\"windows11\",\"ubuntu2604lts\",\"macos27\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\",\"macos27\":\"macOS 27\"},"

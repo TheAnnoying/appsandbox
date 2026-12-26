@@ -6,7 +6,7 @@
 typedef struct {
     AsbVmId id;
     GUID runtime;
-    wchar_t name[256],os_type[32],user[128];
+    wchar_t name[256],os_type[32],linux_distro[32],user[128];
     DWORD ssh_port;
     UINT64 ssh_session,transfer_id;
 } AsbHeadlessTarget;

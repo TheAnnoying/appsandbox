@@ -23,6 +23,7 @@
 #include "iso_mount.h"
 #include "ubuntu_archive.h"
 #include "ubuntu_vhdx.h"
+#include "arch_vhdx.h"
 #include "windows_media.h"
 #include "prefetch_build_deps.h"
 #include "prefetch_wsl_deps.h"
@@ -2838,6 +2839,22 @@ int wmain(int argc, wchar_t *argv[])
             return 1;
         }
         return do_prefetch_build_deps(codename, kver, out_dir, mirror, iso_root, NULL);
+    }
+
+    if (_wcsicmp(argv[1], L"--arch-to-vhdx") == 0) {
+        const wchar_t *iso = NULL;
+        const wchar_t *output = NULL;
+        int size_gb = 40;
+        for (int i = 2; i < argc; i++) {
+            if (_wcsicmp(argv[i], L"--output") == 0 && i + 1 < argc) output = argv[++i];
+            else if (_wcsicmp(argv[i], L"--size-gb") == 0 && i + 1 < argc) size_gb = _wtoi(argv[++i]);
+            else if (!iso) iso = argv[i];
+        }
+        if (!iso || !output) {
+            log_err(L"--arch-to-vhdx requires <arch-or-omarchy.iso> and --output <vhdx>");
+            return 1;
+        }
+        return do_arch_to_vhdx(iso, output, size_gb);
     }
 
     if (_wcsicmp(argv[1], L"--ubuntu-to-vhdx") == 0) {

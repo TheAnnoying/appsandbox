@@ -36,10 +36,12 @@ appsandbox-agent: appsandbox-agent.c $(wildcard protocol.h ../../../src/core/pro
 	$(CC) $(CFLAGS) -I$(CAPTURE_DIR) -I../../../src/core -o $@ appsandbox-agent.c $(CAPTURE_DIR)/asb_files.c $(CAPTURE_DIR)/asb_files_posix.c $(TRANSPORT_SRC) $(LDFLAGS) -lsystemd
 
 # Display daemon needs libdrm for drmModeGetFB2 + drmPrimeHandleToFD.
+DX_CFLAGS := $(if $(wildcard ../directx-headers/include/wsl/winadapter.h),-I../directx-headers/include,$(shell pkg-config --cflags DirectX-Headers 2>/dev/null))
+
 appsandbox-display: appsandbox-display.c $(TRANSPORT_HEADERS) $(TRANSPORT_SRC) display-gpu.c display-gpu.h $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_socket.h $(CAPTURE_DIR)/asb_capture_service.c $(CAPTURE_DIR)/asb_capture_service.h $(CAPTURE_DIR)/asb_automation.h $(wildcard protocol.h ../../../src/core/protocol.h) \
                     $(wildcard ../asb_drm/asb_drm_uapi.h ../asb_drm-src/asb_drm_uapi.h) \
                     $(wildcard ../dxgkrnl/.source/src/include/uapi/misc/d3dkmthk.h ../dxgkrnl-src/include/uapi/misc/d3dkmthk.h)
-	$(CC) $(CFLAGS) $(shell pkg-config --cflags libdrm DirectX-Headers) \
+	$(CC) $(CFLAGS) $(shell pkg-config --cflags libdrm) $(DX_CFLAGS) \
 	       -I$(CAPTURE_DIR) -I../../../src/core -I../asb_drm -I../dxgkrnl/.source/src/include/uapi/misc \
 	       -I../asb_drm-src -I../dxgkrnl-src/include/uapi/misc \
 	       -o $@ appsandbox-display.c display-gpu.c $(CAPTURE_DIR)/asb_capture_socket.c $(CAPTURE_DIR)/asb_capture_service.c \

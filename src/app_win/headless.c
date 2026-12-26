@@ -293,9 +293,9 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos += sprintf_s(out + pos, cap - pos, "{\"id\":\"%s\",\"name\":", id);
     pos  = append_wstr(out, cap, pos, v->name);
     pos += sprintf_s(out + pos, cap - pos, ",\"osType\":");
-    pos  = append_wstr(out, cap, pos, asb_api_guest_os_type(v->os_type));
+    pos  = append_wstr(out, cap, pos, asb_api_guest_os_type(v->linux_distro[0] ? v->linux_distro : v->os_type));
     pos += sprintf_s(out + pos, cap - pos, ",\"osName\":");
-    pos  = append_wstr(out, cap, pos, asb_api_guest_os_name(v->os_type));
+    pos  = append_wstr(out, cap, pos, asb_api_guest_os_name(v->linux_distro[0] ? v->linux_distro : v->os_type));
     asb_vm_disk_directory((AsbVm)v, disk_directory, MAX_PATH);
     pos += sprintf_s(out + pos, cap - pos, ",\"diskDirectory\":");
     pos = append_wstr(out, cap, pos, disk_directory);
@@ -1104,8 +1104,8 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
                 char id[ASB_VM_ID_TEXT_SIZE],meta[1024],name[1024],os[128],os_name[128];
                 asb_vm_id_format(target->id,id);
                 WideCharToMultiByte(CP_UTF8,0,target->name,-1,name,sizeof(name),NULL,NULL);
-                WideCharToMultiByte(CP_UTF8,0,asb_api_guest_os_type(target->os_type),-1,os,sizeof(os),NULL,NULL);
-                WideCharToMultiByte(CP_UTF8,0,asb_api_guest_os_name(target->os_type),-1,os_name,sizeof(os_name),NULL,NULL);
+                WideCharToMultiByte(CP_UTF8,0,asb_api_guest_os_type(target->linux_distro[0]?target->linux_distro:target->os_type),-1,os,sizeof(os),NULL,NULL);
+                WideCharToMultiByte(CP_UTF8,0,asb_api_guest_os_name(target->linux_distro[0]?target->linux_distro:target->os_type),-1,os_name,sizeof(os_name),NULL,NULL);
                 sprintf_s(meta,sizeof(meta),"{\"vmId\":\"%s\",\"vm\":\"%s\",\"osType\":\"%s\",\"osName\":\"%s\",\"width\":%u,\"height\":%u,\"stride\":%u,\"frameSeq\":%llu,\"gpuSharingActive\":%s,\"elapsedMs\":%llu}",
                     id,name,os,os_name,capture.header.width,capture.header.height,capture.header.stride,capture.header.frame_seq,capture.header.flags&ASB_SCREENSHOT_GPU_SHARED?"true":"false",GetTickCount64()-start);
                 size_t size=strlen(image)+strlen(meta)+100;
@@ -1200,6 +1200,7 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     call->target.id=vm->unique_id;call->target.runtime=vm->runtime_id;
     wcscpy_s(call->target.name,ARRAYSIZE(call->target.name),vm->name);
     wcscpy_s(call->target.os_type,ARRAYSIZE(call->target.os_type),vm->os_type);
+    wcscpy_s(call->target.linux_distro,ARRAYSIZE(call->target.linux_distro),vm->linux_distro);
     wcscpy_s(call->target.user,ARRAYSIZE(call->target.user),vm->admin_user);
     call->target.ssh_port=vm->ssh_port;
     call->target.ssh_session=session_id;
@@ -1337,7 +1338,7 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
 
     is_linux = (_wcsicmp(os, L"Linux") == 0);
     is_win   = (_wcsicmp(os, L"Windows") == 0);
-    if (!is_linux && !is_win) return "Only Windows 11 and Ubuntu 26.04 LTS guests are supported on a Windows host.";
+    if (!is_linux && !is_win) return "Only Windows 11, Ubuntu 26.04 LTS, and Omarchy guests are supported on a Windows host.";
     from_template = (tpl && tpl[0] != L'\0');
 
     /* name / hostname */
@@ -1671,7 +1672,7 @@ static int handle_request(PHTTP_REQUEST req)
                 return 0;
             }
             AsbVmConfig cfg; int iv; BOOL bv;
-            wchar_t name[256]={0}, os[32]={0}, img[MAX_PATH]={0}, tpl[256]={0};
+            wchar_t name[256]={0}, os[32]={0}, os_id[32]={0}, img[MAX_PATH]={0}, tpl[256]={0};
             wchar_t user[128]={0}, pass[256]={0}, adapter[256]={0};
             wchar_t disk_directory[MAX_PATH + 1]={0};
             wchar_t gpu_id[512]={0};
@@ -1686,7 +1687,10 @@ static int handle_request(PHTTP_REQUEST req)
             api_json_get_string(body, L"name", name, 256);
             api_json_get_string(body, L"osType", os, 32);
             const AsbApiGuestOs *guest=asb_api_guest_os(os);
-            if (guest) wcscpy_s(os,ARRAYSIZE(os),guest->backend);
+            if (guest) {
+                wcscpy_s(os_id,ARRAYSIZE(os_id),guest->id);
+                wcscpy_s(os,ARRAYSIZE(os),guest->backend);
+            }
             api_json_get_string(body, L"imagePath", img, MAX_PATH);
             api_json_get_string(body, L"templateName", tpl, 256);
             wchar_t template_id_text[ASB_TEMPLATE_ID_TEXT_SIZE]={0};
@@ -1738,7 +1742,7 @@ static int handle_request(PHTTP_REQUEST req)
             }
             trim_ws(disk_directory);
             trim_ws(name); trim_ws(user);   /* match the GUI's .value.trim() */
-            cfg.name = name; cfg.os_type = os; cfg.image_path = img;
+            cfg.name = name; cfg.os_type = os_id[0]?os_id:os; cfg.image_path = img;
             cfg.template_name=template_id?NULL:tpl;cfg.template_id=template_id;cfg.username = user; cfg.password = pass;
             cfg.net_adapter = adapter;
             cfg.disk_directory = disk_directory;

@@ -251,6 +251,47 @@ static uid_t find_graphical_session_uid(void)
     return found;
 }
 
+/* True if /run/user/<uid>/ has an active Wayland compositor socket
+ * (wayland-0, wayland-1, ...). Covers Hyprland, Sway, KDE, COSMIC, GNOME, etc. */
+static int has_wayland_socket(uid_t uid)
+{
+    char xdg_rt[64];
+    snprintf(xdg_rt, sizeof(xdg_rt), "/run/user/%u", (unsigned)uid);
+    DIR *d = opendir(xdg_rt);
+    if (!d) return 0;
+    struct dirent *de;
+    int found = 0;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, "wayland-", 8) != 0) continue;
+        if (strstr(de->d_name, ".lock") != NULL) continue;
+        char path[384];
+        snprintf(path, sizeof(path), "%s/%s", xdg_rt, de->d_name);
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISSOCK(st.st_mode)) { found = 1; break; }
+    }
+    closedir(d);
+    return found;
+}
+
+static uid_t find_display_session_uid(void)
+{
+    uid_t uid = find_graphical_session_uid();
+    if (uid != 0) return uid;
+    DIR *d = opendir("/run/user");
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        char *end = NULL;
+        unsigned long v = strtoul(de->d_name, &end, 10);
+        if (!end || *end != '\0' || v < 1000 || v >= 65534) continue;
+        if (!uid_is_real_user((uid_t)v)) continue;
+        if (has_wayland_socket((uid_t)v)) { uid = (uid_t)v; break; }
+    }
+    closedir(d);
+    return uid;
+}
+
 /* User session is "ready" once Mutter has dropped its XWayland auth
  * cookie. Before that, xcb_connect would fail with the no-auth-protocol
  * error we saw on early spawns. */
@@ -580,8 +621,8 @@ static void *heartbeat_thread(void *arg)
          * it never has to probe the frame channel to find out. send_line is
          * mutex-locked, so this is safe alongside the command thread's replies. */
         {
-            uid_t uid = find_graphical_session_uid();
-            int ready = (uid != 0 && is_user_session_ready(uid));
+            uid_t uid = find_display_session_uid();
+            int ready = (uid != 0 && (is_user_session_ready(uid) || has_wayland_socket(uid)));
             if (ready != idd_last) {
                 send_line(fd, ready ? "idd_status:ok" : "idd_status:not_found");
                 idd_last = ready;
@@ -615,7 +656,7 @@ static void handle_set_ip(int fd, const char *tag, const char *args)
     const char *slash  = strchr(args, '/');
     const char *colon2 = slash ? strchr(slash, ':') : NULL;
     size_t ip_len, pfx_len;
-    char cmd[2400];
+    char cmd[4096];
     int n, rc;
 
     if (!slash || !colon2) {
@@ -633,6 +674,39 @@ static void handle_set_ip(int fd, const char *tag, const char *args)
     snprintf(gw, sizeof(gw), "%s", colon2 + 1);
 
     n = snprintf(cmd, sizeof(cmd),
+        "if ! command -v netplan >/dev/null 2>&1; then "
+        /* Non-netplan distros (Arch/Omarchy/CachyOS/Fedora): persist via
+         * systemd-networkd and also apply immediately with iproute2 so the
+         * guest gets NAT networking + DNS without requiring netplan. */
+        "  mkdir -p /etc/systemd/network && "
+        "  umask 022 && cat > /etc/systemd/network/10-appsandbox.network <<EOF\n"
+        "[Match]\n"
+        "Name=e*\n"
+        "[Network]\n"
+        "Address=%s/%s\n"
+        "Gateway=%s\n"
+        "DNS=%s\n"
+        "DNS=8.8.8.8\n"
+        "EOF\n"
+        "  NIC=$(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^e' | head -n1); "
+        "  if [ -n \"$NIC\" ]; then "
+        "    ip link set \"$NIC\" up 2>&1; "
+        "    ip addr flush dev \"$NIC\" 2>&1 || true; "
+        "    ip addr add %s/%s dev \"$NIC\" 2>&1; "
+        "    ip route replace default via %s dev \"$NIC\" 2>&1; "
+        "  fi; "
+        "  if [ ! -e /etc/resolv.conf ] || { [ -L /etc/resolv.conf ] && ! systemctl is-active --quiet systemd-resolved; }; then "
+        "    rm -f /etc/resolv.conf; "
+        "    printf 'nameserver %s\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; "
+        "  fi; "
+        "  systemctl enable systemd-networkd >/dev/null 2>&1 || true; "
+        "  systemctl restart systemd-networkd >/dev/null 2>&1 || true; "
+        "  for i in 1 2 3 4 5 6 7 8 9 10; do "
+        "    ip -4 addr show | grep -q '%s/' && exit 0; "
+        "    sleep 0.5; "
+        "  done; "
+        "  echo 'set_ip: address never appeared'; ip -4 addr show; exit 1; "
+        "fi; "
         /* Pick the renderer by probing whether the NetworkManager service
          * is active (Ubuntu Desktop); otherwise default to systemd-networkd
          * (Server). Writing a netplan with the wrong renderer makes the
@@ -701,6 +775,9 @@ static void handle_set_ip(int fd, const char *tag, const char *args)
         "  sleep 0.5; "
         "done; "
         "echo 'set_ip: address never appeared'; ip -4 addr show; exit 1",
+        ip, prefix, gw, gw,
+        ip, prefix, gw,
+        gw, ip,
         ip, prefix, gw, gw, ip);
     if (n < 0 || n >= (int)sizeof(cmd)) {
         send_reply(fd, tag, "error:cmd_too_long");
@@ -912,13 +989,13 @@ static int deploy_ssh_key(const char *pubkey)
  * calls just confirm state. */
 static void handle_ssh_enable(int fd, const char *tag)
 {
-    if (run_sync("systemctl is-active --quiet ssh") == 0) {
+    if (run_sync("systemctl is-active --quiet ssh || systemctl is-active --quiet sshd") == 0) {
         agent_log("ssh: already running");
         start_ssh_proxy();
         send_reply(fd, tag, "ssh_ready");
         return;
     }
-    int rc = run_sync("systemctl enable --now ssh 2>&1");
+    int rc = run_sync("systemctl enable --now ssh 2>&1 || systemctl enable --now sshd 2>&1");
     if (rc == 0) {
         agent_log("ssh: enabled and started");
         start_ssh_proxy();

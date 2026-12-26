@@ -330,7 +330,7 @@ void asb_display_release(struct asb_device *asb, struct drm_file *file)
 }
 
 static int asb_connector_atomic_check(struct drm_connector *connector,
-                                      struct drm_atomic_state *state)
+                                      asb_drm_atomic_state_t *state)
 {
 	struct drm_connector_state *old = drm_atomic_get_old_connector_state(state, connector);
 	struct drm_connector_state *new = drm_atomic_get_new_connector_state(state, connector);

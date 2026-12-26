@@ -29,9 +29,11 @@
 #include <time.h>
 #include <signal.h>
 #include <poll.h>
+#include <dirent.h>
 #include <systemd/sd-daemon.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #include <sys/inotify.h>
@@ -321,6 +323,7 @@ struct cursor_state {
     int32_t   last_x, last_y;
     uint32_t  last_hotspot_x, last_hotspot_y;
     uint32_t  shape_id;
+    int       blank_sent;
 };
 
 static void cursor_init(int fd, struct cursor_state *cur)
@@ -408,6 +411,40 @@ static int cursor_tick(int client_fd, int drm_fd, struct cursor_state *cur)
     int pos_changed   = (cx != cur->last_x) || (cy != cur->last_y) ||
                         (hx != cur->last_hotspot_x) || (hy != cur->last_hotspot_y);
     int shape_changed = (fb_id != cur->last_fb_id);
+
+    /* Compositors that render a software cursor into the primary framebuffer
+     * (e.g. Hyprland/Aquamarine when GBM cursor allocation falls back) leave
+     * the hardware cursor plane unused (fb_id == 0). Send a 1x1 transparent
+     * cursor with visible=1 once so the host hides its default IDC_ARROW
+     * (eliminating the double cursor) without triggering hidden-cursor
+     * relative-mouse lock. If a hardware cursor plane is attached later,
+     * shape_changed immediately replaces it with the real cursor bitmap. */
+    if (fb_id == 0 && cur->shape_id == 0 && !cur->blank_sent) {
+        static const uint8_t transparent_px[4] = {0, 0, 0, 0};
+        struct cursor_header h;
+        memset(&h, 0, sizeof(h));
+        h.magic           = CURSOR_MAGIC;
+        h.x               = cx;
+        h.y               = cy;
+        h.visible         = 1;
+        h.shape_updated   = 1;
+        h.shape_id        = 1;
+        h.width           = 1;
+        h.height          = 1;
+        h.pitch           = 4;
+        h.xhot            = 0;
+        h.yhot            = 0;
+        h.cursor_type     = CURSOR_TYPE_ALPHA;
+        h.shape_data_size = sizeof(transparent_px);
+        if (send_all(client_fd, &h, sizeof(h)) < 0 ||
+            send_all(client_fd, transparent_px, sizeof(transparent_px)) < 0)
+            return -1;
+        cur->blank_sent = 1;
+        cur->shape_id   = 1;
+        cur->last_x     = cx;
+        cur->last_y     = cy;
+        return 0;
+    }
 
     if (!pos_changed && !shape_changed) return 0;
 
@@ -723,18 +760,99 @@ static uint64_t display_time_ms(void)
     return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+/* Aquamarine (Hyprland's DRM backend) skips re-probing connector modes on
+ * DRM hotplug when the connector stays connected. Notify any active Hyprland
+ * instance over its IPC socket so Match Window Size applies immediately.
+ * Supports both Hyprland 0.57+ Lua (`eval hl.monitor(...)`) and classic
+ * `keyword monitor ...` syntax; no-op on non-Hyprland sessions (e.g. GNOME). */
+static int hyprland_ipc_send(const char *sock_path, const char *cmd, char *resp, size_t resp_cap)
+{
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) { close(s); return -1; }
+    strcpy(addr.sun_path, sock_path);
+    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(s); return -1; }
+    size_t len = strlen(cmd);
+    ssize_t wr = send(s, cmd, len, MSG_NOSIGNAL);
+    if (wr != (ssize_t)len) { close(s); return -1; }
+    ssize_t rd = recv(s, resp, resp_cap - 1, 0);
+    close(s);
+    if (rd < 0) return -1;
+    resp[rd] = '\0';
+    return 0;
+}
+
+static void hyprland_apply_mode(uint32_t width, uint32_t height, uint32_t refresh)
+{
+    if (!width || !height) return;
+    if (!refresh) refresh = 60;
+
+    DIR *users = opendir("/run/user");
+    if (!users) return;
+    char best_sock[768] = {0};
+    time_t best_mtime = 0;
+    struct dirent *ue;
+    while ((ue = readdir(users)) != NULL) {
+        if (ue->d_name[0] < '0' || ue->d_name[0] > '9') continue;
+        char hypr_dir[384];
+        snprintf(hypr_dir, sizeof(hypr_dir), "/run/user/%s/hypr", ue->d_name);
+        DIR *hd = opendir(hypr_dir);
+        if (!hd) continue;
+        struct dirent *he;
+        while ((he = readdir(hd)) != NULL) {
+            if (he->d_name[0] == '.') continue;
+            char cand[768];
+            int n = snprintf(cand, sizeof(cand), "%s/%s/.socket.sock", hypr_dir, he->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(cand)) continue;
+            struct stat st;
+            if (stat(cand, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_mtime >= best_mtime) {
+                best_mtime = st.st_mtime;
+                snprintf(best_sock, sizeof(best_sock), "%s", cand);
+            }
+        }
+        closedir(hd);
+    }
+    closedir(users);
+    if (!best_sock[0]) return;
+
+    char cmd[256], resp[128] = {0};
+    snprintf(cmd, sizeof(cmd),
+             "eval hl.monitor({ output = \"Virtual-1\", mode = \"%ux%u@%u\", position = \"auto\", scale = \"auto\" })",
+             width, height, refresh);
+    if (hyprland_ipc_send(best_sock, cmd, resp, sizeof(resp)) == 0) {
+        if (strncmp(resp, "unknown request", 15) == 0) {
+            snprintf(cmd, sizeof(cmd), "keyword monitor Virtual-1,%ux%u@%u,auto,auto",
+                     width, height, refresh);
+            resp[0] = '\0';
+            hyprland_ipc_send(best_sock, cmd, resp, sizeof(resp));
+        }
+        agent_log("hyprland mode %ux%u@%u -> %.32s", width, height, refresh, resp);
+    }
+}
+
 static int display_config_set(int fd, struct display_config *config,
                               struct drm_asb_display_config next)
 {
     if (!config->supported) return 0;
     if (config->current.flags == next.flags && config->current.width == next.width &&
         config->current.height == next.height && config->current.refresh == next.refresh) return 0;
+    int size_changed = config->current.width != next.width ||
+                       config->current.height != next.height ||
+                       config->current.refresh != next.refresh ||
+                       ((config->current.flags ^ next.flags) & ASB_DRM_DISPLAY_MATCH_WINDOW) != 0;
     next.operation = ASB_DRM_DISPLAY_SET;
     if (drmIoctl(fd, DRM_IOCTL_ASB_DISPLAY_CONFIG, &next) < 0) {
         agent_log("display mode update failed: %s", strerror(errno));
         return -1;
     }
     config->current = next;
+    if (size_changed)
+        hyprland_apply_mode(next.width, next.height, next.refresh ? next.refresh : 60);
     return 0;
 }
 
@@ -937,7 +1055,7 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
         clock_gettime(CLOCK_MONOTONIC, &now);
         int64_t remaining = (next.tv_sec - now.tv_sec) * 1000000000LL + next.tv_nsec - now.tv_nsec;
         if (remaining <= 0) {
-            if (cursor_tick(client_fd, ctx.fd, &cur) < 0) break;
+            if (queried && cursor_tick(client_fd, ctx.fd, &cur) < 0) break;
             next = now;
             next.tv_nsec += FRAME_INTERVAL_NS;
             if (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; ++next.tv_sec; }

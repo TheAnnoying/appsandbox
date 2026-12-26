@@ -116,6 +116,9 @@ void stage_linux_agent_and_extras(const wchar_t *staging,
                                   const wchar_t *res_dir,
                                   BOOL ssh_enabled);
 
+/* Build a NoCloud cidata ISO from a staging directory for Arch/Omarchy bootstrap. */
+HRESULT iso_create_linux_seed(const wchar_t *iso_path, const wchar_t *staging_dir);
+
 /* Hash a wide-char plaintext password into glibc $6$<salt>$<sha512> format
    for /etc/shadow. Generates a fresh random 16-char salt. UTF-8 conversion
    of the plaintext is wiped on return. Returns TRUE on success. */

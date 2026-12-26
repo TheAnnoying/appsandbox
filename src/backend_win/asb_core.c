@@ -777,6 +777,8 @@ static BOOL save_vm_list(void)
         fwprintf(f, L"Id=%s\n", id);
         fwprintf(f, L"Name=%s\n", VM_AT(i).name);
         fwprintf(f, L"OsType=%s\n", VM_AT(i).os_type);
+        if (VM_AT(i).linux_distro[0] != L'\0')
+            fwprintf(f, L"LinuxDistro=%s\n", VM_AT(i).linux_distro);
         fwprintf(f, L"ImagePath=%s\n", VM_AT(i).image_path);
         fwprintf(f, L"VhdxPath=%s\n", VM_AT(i).vhdx_path);
         fwprintf(f, L"RamMB=%lu\n", VM_AT(i).ram_mb);
@@ -790,6 +792,8 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"NetAdapter=%s\n", VM_AT(i).net_adapter);
         if (VM_AT(i).mac_address[0])
             fwprintf(f, L"MacAddress=%s\n", VM_AT(i).mac_address);
+        if (VM_AT(i).install_iso_path[0] != L'\0')
+            fwprintf(f, L"InstallIso=%s\n", VM_AT(i).install_iso_path);
         if (VM_AT(i).resources_iso_path[0] != L'\0')
             fwprintf(f, L"ResourcesIso=%s\n", VM_AT(i).resources_iso_path);
         if (VM_AT(i).nat_ip[0] != '\0')
@@ -956,6 +960,8 @@ static void load_vm_list(void)
             wcscpy_s(vm->name, 256, line + 5);
         else if (wcsncmp(line, L"OsType=", 7) == 0)
             wcscpy_s(vm->os_type, 32, line + 7);
+        else if (wcsncmp(line, L"LinuxDistro=", 12) == 0)
+            wcscpy_s(vm->linux_distro, 32, line + 12);
         else if (wcsncmp(line, L"ImagePath=", 10) == 0)
             wcscpy_s(vm->image_path, MAX_PATH, line + 10);
         else if (wcsncmp(line, L"VhdxPath=", 9) == 0)
@@ -980,6 +986,8 @@ static void load_vm_list(void)
             wcscpy_s(vm->net_adapter, 256, line + 11);
         else if (wcsncmp(line, L"MacAddress=", 11) == 0)
             wcsncpy_s(vm->mac_address, ARRAYSIZE(vm->mac_address), line + 11, _TRUNCATE);
+        else if (wcsncmp(line, L"InstallIso=", 11) == 0)
+            wcscpy_s(vm->install_iso_path, MAX_PATH, line + 11);
         else if (wcsncmp(line, L"ResourcesIso=", 13) == 0)
             wcscpy_s(vm->resources_iso_path, MAX_PATH, line + 13);
         else if (wcsncmp(line, L"NatIp=", 6) == 0)
@@ -1883,6 +1891,8 @@ done:
         if (inst) {
             inst->building_vhdx = FALSE;
             wcscpy_s(inst->mac_address, ARRAYSIZE(inst->mac_address), args->config.mac_address);
+            wcscpy_s(inst->install_iso_path, MAX_PATH, args->config.install_iso_path);
+            wcscpy_s(inst->resources_iso_path, MAX_PATH, args->config.resources_iso_path);
             wcscpy_s(inst->resources_iso_path, MAX_PATH, args->config.resources_iso_path);
 
             if (SUCCEEDED(args->result)) {
@@ -2235,7 +2245,217 @@ typedef struct {
     char        host_variant[32];
     char        host_input_method[64];
     char        host_tz[64];
+    wchar_t     ssh_pubkey[512];
 } LinuxCreateArgs;
+
+static BOOL write_utf8_file(const wchar_t *path, const char *text)
+{
+    FILE *f = NULL;
+    if (_wfopen_s(&f, path, L"wb") != 0 || !f) return FALSE;
+    size_t len = strlen(text);
+    BOOL ok = (len == 0 || fwrite(text, 1, len, f) == len);
+    if (fclose(f) != 0) ok = FALSE;
+    return ok;
+}
+
+static BOOL build_arch_cidata_seed(const LinuxCreateArgs *args, const wchar_t *exe_dir,
+                                   const wchar_t *staging, const wchar_t *extras,
+                                   const char *admin_pw_hash, wchar_t *res_iso_out,
+                                   wchar_t *error_msg, size_t error_msg_cap)
+{
+    wchar_t seed_dir[MAX_PATH], script_src[MAX_PATH], script_dst[MAX_PATH], path[MAX_PATH];
+    wchar_t sys_dir[MAX_PATH], cmd[2048];
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = { 0 };
+    DWORD exit_code = 1;
+    char user_utf8[128], host_utf8[256], pubkey_utf8[1024] = { 0 };
+    char meta_data[512];
+
+    swprintf_s(seed_dir, MAX_PATH, L"%s\\cidata_seed", staging);
+    CreateDirectoryW(seed_dir, NULL);
+
+    /* Overlay local repo guest patches (asb_drm Linux 7.3 compat and
+       distro-agnostic appsandbox-agent/display Wayland/Hyprland/sshd/networkd
+       handling), extract cached DirectX-Headers v1.621.0 (for <wsl/winadapter.h>
+       needed to build appsandbox-display offline inside Arch/Omarchy), and
+       stage libllvm21 runtime compat so /opt/wsl-mesa's asb_drm GPU-shared
+       scanout works on distros with newer system LLVM (e.g. Arch LLVM 23). */
+    GetSystemDirectoryW(sys_dir, MAX_PATH);
+    {
+        wchar_t local_src[MAX_PATH], dst_dir[MAX_PATH], dx_tgz[MAX_PATH], llvm_deb[MAX_PATH];
+        const struct { const wchar_t *rel_src; const wchar_t *rel_dst; } overlays[] = {
+            { L"tools\\linux\\asb_drm\\asb_drm.h",            L"asb_drm-src\\asb_drm.h" },
+            { L"tools\\linux\\asb_drm\\asb_drm_mode.c",       L"asb_drm-src\\asb_drm_mode.c" },
+            { L"tools\\linux\\asb_drm\\asb_drm_connector.c",  L"asb_drm-src\\asb_drm_connector.c" },
+            { L"tools\\linux\\asb_drm\\asb_drm_plane.c",      L"asb_drm-src\\asb_drm_plane.c" },
+            { L"tools\\linux\\agent\\appsandbox-agent.c",     L"agent-src\\appsandbox-agent.c" },
+            { L"tools\\linux\\agent\\appsandbox-display.c",   L"agent-src\\appsandbox-display.c" },
+        };
+        for (size_t i = 0; i < ARRAYSIZE(overlays); i++) {
+            swprintf_s(local_src, MAX_PATH, L"%s\\..\\..\\%s", exe_dir, overlays[i].rel_src);
+            if (GetFileAttributesW(local_src) != INVALID_FILE_ATTRIBUTES) {
+                swprintf_s(dst_dir, MAX_PATH, L"%s\\%s", extras, overlays[i].rel_dst);
+                CopyFileW(local_src, dst_dir, FALSE);
+            }
+        }
+
+        swprintf_s(dx_tgz, MAX_PATH, L"%s\\DirectX-Headers-v1.621.0.tar.gz", exe_dir);
+        if (GetFileAttributesW(dx_tgz) == INVALID_FILE_ATTRIBUTES) {
+            swprintf_s(cmd, ARRAYSIZE(cmd),
+                       L"\"%s\\curl.exe\" -fsSL -o \"%s\" "
+                       L"\"https://github.com/microsoft/DirectX-Headers/archive/refs/tags/v1.621.0.tar.gz\"",
+                       sys_dir, dx_tgz);
+            STARTUPINFOW dsi = { sizeof(dsi) };
+            PROCESS_INFORMATION dpi = { 0 };
+            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &dsi, &dpi)) {
+                WaitForSingleObject(dpi.hProcess, INFINITE);
+                CloseHandle(dpi.hProcess);
+                CloseHandle(dpi.hThread);
+            }
+        }
+        if (GetFileAttributesW(dx_tgz) != INVALID_FILE_ATTRIBUTES) {
+            swprintf_s(dst_dir, MAX_PATH, L"%s\\directx-headers", extras);
+            CreateDirectoryW(dst_dir, NULL);
+            swprintf_s(cmd, ARRAYSIZE(cmd),
+                       L"\"%s\\tar.exe\" -xzf \"%s\" --strip-components=1 -C \"%s\"",
+                       sys_dir, dx_tgz, dst_dir);
+            STARTUPINFOW tsi = { sizeof(tsi) };
+            PROCESS_INFORMATION tpi = { 0 };
+            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &tsi, &tpi)) {
+                WaitForSingleObject(tpi.hProcess, INFINITE);
+                CloseHandle(tpi.hProcess);
+                CloseHandle(tpi.hThread);
+            }
+        }
+
+        swprintf_s(llvm_deb, MAX_PATH, L"%s\\libllvm21_21.1.8-13ubuntu1_amd64.deb", exe_dir);
+        if (GetFileAttributesW(llvm_deb) == INVALID_FILE_ATTRIBUTES) {
+            swprintf_s(cmd, ARRAYSIZE(cmd),
+                       L"\"%s\\curl.exe\" -fsSL -o \"%s\" "
+                       L"\"https://archive.ubuntu.com/ubuntu/pool/main/l/llvm-toolchain-21/libllvm21_21.1.8-13ubuntu1_amd64.deb\"",
+                       sys_dir, llvm_deb);
+            STARTUPINFOW lsi = { sizeof(lsi) };
+            PROCESS_INFORMATION lpi = { 0 };
+            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &lsi, &lpi)) {
+                WaitForSingleObject(lpi.hProcess, INFINITE);
+                CloseHandle(lpi.hProcess);
+                CloseHandle(lpi.hThread);
+            }
+        }
+        if (GetFileAttributesW(llvm_deb) != INVALID_FILE_ATTRIBUTES) {
+            swprintf_s(dst_dir, MAX_PATH, L"%s\\wsl-mesa-compat", extras);
+            CreateDirectoryW(dst_dir, NULL);
+            swprintf_s(path, MAX_PATH, L"%s\\libllvm21.deb", dst_dir);
+            CopyFileW(llvm_deb, path, FALSE);
+        }
+    }
+
+    /* Pack extras/ into extras.tar so Unix paths, permissions, and long names
+       survive ISO9660+Joliet intact. */
+    swprintf_s(path, MAX_PATH, L"%s\\extras.tar", seed_dir);
+    swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\\tar.exe\" -cf \"%s\" -C \"%s\" .",
+               sys_dir, path, extras);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        swprintf_s(error_msg, error_msg_cap, L"Failed to launch tar.exe (%lu)", GetLastError());
+        return FALSE;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (exit_code != 0) {
+        swprintf_s(error_msg, error_msg_cap, L"Failed to pack Linux extras.tar (%lu)", exit_code);
+        return FALSE;
+    }
+
+    /* Locate tools\linux\arch\ scripts relative to repo root (dev build) or exe_dir\resources\linux\arch. */
+    const wchar_t *scripts[] = { L"asb-bootstrap.sh", L"asb-firstboot.sh" };
+    for (int i = 0; i < 2; i++) {
+        swprintf_s(script_src, MAX_PATH, L"%s\\resources\\linux\\arch\\%s", exe_dir, scripts[i]);
+        if (GetFileAttributesW(script_src) == INVALID_FILE_ATTRIBUTES)
+            swprintf_s(script_src, MAX_PATH, L"%s\\..\\..\\tools\\linux\\arch\\%s", exe_dir, scripts[i]);
+        swprintf_s(script_dst, MAX_PATH, L"%s\\%s", seed_dir, scripts[i]);
+        if (!CopyFileW(script_src, script_dst, FALSE)) {
+            swprintf_s(error_msg, error_msg_cap, L"Missing Arch bootstrap script: %s", scripts[i]);
+            return FALSE;
+        }
+    }
+
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.admin_user, -1,
+                             user_utf8, sizeof(user_utf8), NULL, NULL) ||
+        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.name, -1,
+                             host_utf8, sizeof(host_utf8), NULL, NULL)) {
+        wcscpy_s(error_msg, error_msg_cap, L"Failed to convert Linux account metadata to UTF-8");
+        return FALSE;
+    }
+
+    /* Provisioning markers consumed by asb-bootstrap.sh / asb-firstboot.sh. */
+    struct { const wchar_t *name; const char *val; } markers[] = {
+        { L"admin-user.marker", user_utf8 },
+        { L"admin-hash.marker", admin_pw_hash },
+        { L"hostname.marker", host_utf8 },
+        { L"timezone.marker", args->host_tz },
+        { L"locale.marker", args->host_locale },
+        { L"keyboard.marker", args->host_xkb[0] ? args->host_xkb : NULL },
+        { L"keyboard-variant.marker", args->host_variant[0] ? args->host_variant : NULL },
+        { L"input-method.marker", args->host_input_method[0] ? args->host_input_method : NULL },
+        { L"ssh-enabled.marker", args->config.ssh_enabled ? "1" : NULL },
+    };
+    for (size_t i = 0; i < ARRAYSIZE(markers); i++) {
+        if (!markers[i].val) continue;
+        swprintf_s(path, MAX_PATH, L"%s\\%s", seed_dir, markers[i].name);
+        if (!write_utf8_file(path, markers[i].val)) {
+            wcscpy_s(error_msg, error_msg_cap, L"Failed to write Linux provisioning marker");
+            return FALSE;
+        }
+    }
+    if (args->config.ssh_deploy_key && args->ssh_pubkey[0]) {
+        WideCharToMultiByte(CP_UTF8, 0, args->ssh_pubkey, -1,
+                            pubkey_utf8, sizeof(pubkey_utf8), NULL, NULL);
+        swprintf_s(path, MAX_PATH, L"%s\\ssh-pubkey.marker", seed_dir);
+        if (!write_utf8_file(path, pubkey_utf8)) {
+            wcscpy_s(error_msg, error_msg_cap, L"Failed to write SSH public key marker");
+            return FALSE;
+        }
+    }
+
+    /* cloud-init NoCloud meta-data + user-data. */
+    snprintf(meta_data, sizeof(meta_data),
+             "instance-id: asb-%s\nlocal-hostname: %s\n", host_utf8, host_utf8);
+    static const char user_data[] =
+        "#cloud-config\n"
+        "runcmd:\n"
+        "  - |\n"
+        "    set -x\n"
+        "    exec >/dev/ttyS0 2>&1\n"
+        "    mkdir -p /run/asb-seed\n"
+        "    for d in /dev/disk/by-label/cidata /dev/disk/by-label/CIDATA /dev/sr*; do\n"
+        "      [ -b \"$d\" ] || continue\n"
+        "      if mount -o ro \"$d\" /run/asb-seed 2>/dev/null; then\n"
+        "        if [ -f /run/asb-seed/asb-bootstrap.sh ]; then\n"
+        "          cp /run/asb-seed/asb-bootstrap.sh /tmp/asb-bootstrap.sh\n"
+        "          chmod +x /tmp/asb-bootstrap.sh\n"
+        "          umount /run/asb-seed\n"
+        "          exec /bin/bash /tmp/asb-bootstrap.sh\n"
+        "        fi\n"
+        "        umount /run/asb-seed 2>/dev/null || true\n"
+        "      fi\n"
+        "    done\n"
+        "    echo 'FAIL: cloud-init could not find asb-bootstrap.sh'\n";
+
+    swprintf_s(path, MAX_PATH, L"%s\\meta-data", seed_dir);
+    if (!write_utf8_file(path, meta_data)) return FALSE;
+    swprintf_s(path, MAX_PATH, L"%s\\user-data", seed_dir);
+    if (!write_utf8_file(path, user_data)) return FALSE;
+
+    swprintf_s(res_iso_out, MAX_PATH, L"%s\\resources.iso", args->vhdx_dir);
+    HRESULT hr = iso_create_linux_seed(res_iso_out, seed_dir);
+    if (FAILED(hr)) {
+        swprintf_s(error_msg, error_msg_cap, L"Failed to create cidata seed ISO (0x%08X)", hr);
+        return FALSE;
+    }
+    return TRUE;
+}
 
 static DWORD WINAPI linux_create_thread(LPVOID param)
 {
@@ -2262,6 +2482,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     CreateDirectoryW(staging, NULL);
     swprintf_s(manifest, MAX_PATH, L"%s\\manifest.txt", staging);
 
+    BOOL is_arch = (_wcsicmp(args->config.linux_distro, L"omarchy") == 0);
     {
         swprintf_s(extras, MAX_PATH, L"%s\\extras", staging);
         CreateDirectoryW(extras, NULL);
@@ -2270,7 +2491,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
            asb_drm-src/, dxgkrnl-src/, systemd/, modprobe.d-asb_drm.conf,
            50-appsandbox-gpu, org.gnome.Shell-no-gpu.conf, appsandbox-gpu,
            wsl-mesa.tar.zst directly into <staging>/extras/. */
-        asb_log(L"Prefetch 1/3: downloading Linux sources from GitHub...");
+        asb_log(L"Prefetch 1/%d: downloading Linux sources from GitHub...", is_arch ? 2 : 3);
         swprintf_s(args_buf, 2048,
             L"--prefetch-repo --tag \"" ASB_LINUX_CLIENT_TAG
             L"\" --mesa-tag \"" ASB_LINUX_MESA_TAG
@@ -2284,24 +2505,26 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             goto done;
         }
 
-        asb_log(L"Prefetch 2/3: inspecting the Ubuntu ISO and preparing build packages...");
-        swprintf_s(args_buf, ARRAYSIZE(args_buf),
-            L"--prefetch-build-deps --iso \"%s\" --out-dir \"%s\\local-apt-extras\"",
-            args->config.image_path, extras);
-        hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
-                                  args->config.image_path[0] ? NULL : args->config.image_path,
-                                  args->error_msg, ARRAYSIZE(args->error_msg));
-        if (FAILED(hr)) {
-            args->result = hr;
-            if (!args->error_msg[0])
-                wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
-                          L"Failed to inspect the Ubuntu ISO or prepare guest build packages.");
-            SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
-            goto done;
+        if (!is_arch) {
+            asb_log(L"Prefetch 2/3: inspecting the Ubuntu ISO and preparing build packages...");
+            swprintf_s(args_buf, ARRAYSIZE(args_buf),
+                L"--prefetch-build-deps --iso \"%s\" --out-dir \"%s\\local-apt-extras\"",
+                args->config.image_path, extras);
+            hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
+                                      args->config.image_path[0] ? NULL : args->config.image_path,
+                                      args->error_msg, ARRAYSIZE(args->error_msg));
+            if (FAILED(hr)) {
+                args->result = hr;
+                if (!args->error_msg[0])
+                    wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
+                              L"Failed to inspect the Ubuntu ISO or prepare guest build packages.");
+                SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
+                goto done;
+            }
         }
 
-        /* Prefetch 3: wsl-deps proprietary .so libs from Microsoft NuGet. */
-        asb_log(L"Prefetch 3/3: wsl-deps .so libs...");
+        /* Prefetch wsl-deps proprietary .so libs from Microsoft NuGet. */
+        asb_log(L"Prefetch %d/%d: wsl-deps .so libs...", is_arch ? 2 : 3, is_arch ? 2 : 3);
         wchar_t wsl_out[MAX_PATH];
         swprintf_s(wsl_out, MAX_PATH, L"%s\\wsl-deps", extras);
         swprintf_s(args_buf, 2048,
@@ -2332,42 +2555,72 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     }
     SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
 
-    char user_utf8[128], hostname[256];
-    AsbLinuxProvisioning settings = { .user = user_utf8, .password_hash = admin_pw_hash,
-        .hostname = hostname, .timezone = args->host_tz, .locale = args->host_locale,
-        .keyboard = args->host_xkb[0] ? args->host_xkb : NULL,
-        .keyboard_variant = args->host_variant[0] ? args->host_variant : NULL,
-        .input_method = args->host_input_method[0] ? args->host_input_method : NULL,
-        .ssh_enabled = args->config.ssh_enabled };
-    stage_linux_agent_and_extras(staging, res_dir, args->config.ssh_enabled);
-    int staged = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.admin_user, -1,
-                                     user_utf8, sizeof(user_utf8), NULL, NULL) &&
-        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.name, -1,
-                            hostname, sizeof(hostname), NULL, NULL) &&
-        asb_linux_write_manifest(staging, manifest, &settings) == 0;
-    SecureZeroMemory(admin_pw_hash, sizeof(admin_pw_hash));
-    if (!staged) {
-        args->result = E_FAIL;
-        wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg), L"Failed to generate Linux staging manifest");
-        goto done;
-    }
+    if (is_arch) {
+        wchar_t res_iso[MAX_PATH];
+        if (!build_arch_cidata_seed(args, exe_dir, staging, extras, admin_pw_hash,
+                                    res_iso, args->error_msg, ARRAYSIZE(args->error_msg))) {
+            SecureZeroMemory(admin_pw_hash, sizeof(admin_pw_hash));
+            args->result = E_FAIL;
+            goto done;
+        }
+        SecureZeroMemory(admin_pw_hash, sizeof(admin_pw_hash));
 
-    if (swprintf_s(args_buf, ARRAYSIZE(args_buf),
-               L"--ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\" --extras \"%s\"",
-               args->config.image_path, args->config.vhdx_path, args->config.hdd_gb, manifest, extras) < 0) {
-        args->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
-        goto done;
+        if (swprintf_s(args_buf, ARRAYSIZE(args_buf),
+                   L"--arch-to-vhdx \"%s\" --output \"%s\" --size-gb %lu",
+                   args->config.image_path, args->config.vhdx_path, args->config.hdd_gb) < 0) {
+            args->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+            goto done;
+        }
+        hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL,
+                                  args->error_msg, ARRAYSIZE(args->error_msg));
+        if (FAILED(hr)) {
+            args->result = hr;
+            if (args->error_msg[0] == L'\0')
+                swprintf_s(args->error_msg, 512,
+                           L"Failed to build Arch/Omarchy bootstrap VHDX (0x%08X)", hr);
+            goto done;
+        }
+        args->vhdx_created = TRUE;
+        wcscpy_s(args->config.install_iso_path, MAX_PATH, args->config.image_path);
+        wcscpy_s(args->config.resources_iso_path, MAX_PATH, res_iso);
+    } else {
+        char user_utf8[128], hostname[256];
+        AsbLinuxProvisioning settings = { .user = user_utf8, .password_hash = admin_pw_hash,
+            .hostname = hostname, .timezone = args->host_tz, .locale = args->host_locale,
+            .keyboard = args->host_xkb[0] ? args->host_xkb : NULL,
+            .keyboard_variant = args->host_variant[0] ? args->host_variant : NULL,
+            .input_method = args->host_input_method[0] ? args->host_input_method : NULL,
+            .ssh_enabled = args->config.ssh_enabled };
+        stage_linux_agent_and_extras(staging, res_dir, args->config.ssh_enabled);
+        int staged = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.admin_user, -1,
+                                         user_utf8, sizeof(user_utf8), NULL, NULL) &&
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.name, -1,
+                                hostname, sizeof(hostname), NULL, NULL) &&
+            asb_linux_write_manifest(staging, manifest, &settings) == 0;
+        SecureZeroMemory(admin_pw_hash, sizeof(admin_pw_hash));
+        if (!staged) {
+            args->result = E_FAIL;
+            wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg), L"Failed to generate Linux staging manifest");
+            goto done;
+        }
+
+        if (swprintf_s(args_buf, ARRAYSIZE(args_buf),
+                   L"--ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\" --extras \"%s\"",
+                   args->config.image_path, args->config.vhdx_path, args->config.hdd_gb, manifest, extras) < 0) {
+            args->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+            goto done;
+        }
+        hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL,
+                                  args->error_msg, ARRAYSIZE(args->error_msg));
+        if (FAILED(hr)) {
+            args->result = hr;
+            if (args->error_msg[0] == L'\0')
+                swprintf_s(args->error_msg, 512,
+                           L"Failed to build Linux VHDX from ISO (0x%08X)", hr);
+            goto done;
+        }
+        args->vhdx_created = TRUE;
     }
-    hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL,
-                              args->error_msg, ARRAYSIZE(args->error_msg));
-    if (FAILED(hr)) {
-        args->result = hr;
-        if (args->error_msg[0] == L'\0')
-            swprintf_s(args->error_msg, 512,
-                       L"Failed to build Linux VHDX from ISO (0x%08X)", hr);
-        goto done;
-    }
-    args->vhdx_created = TRUE;
 
     args->config.image_path[0] = L'\0';
 
@@ -2429,6 +2682,8 @@ done:
         if (inst) {
             inst->building_vhdx = FALSE;
             wcscpy_s(inst->mac_address, ARRAYSIZE(inst->mac_address), args->config.mac_address);
+            wcscpy_s(inst->install_iso_path, MAX_PATH, args->config.install_iso_path);
+            wcscpy_s(inst->resources_iso_path, MAX_PATH, args->config.resources_iso_path);
 
             if (SUCCEEDED(args->result)) {
                 VmInstance *heap_inst = args->vm_inst;
@@ -2941,6 +3196,8 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     /* Copy config strings into local VmConfig */
     wcscpy_s(cfg.name, 256, config->name);
     if (effective_os) wcscpy_s(cfg.os_type, 32, effective_os);
+    if (_wcsicmp(cfg.os_type, L"Linux") == 0)
+        wcscpy_s(cfg.linux_distro, ARRAYSIZE(cfg.linux_distro), guest->id);
     if (config->image_path) wcscpy_s(cfg.image_path, MAX_PATH, config->image_path);
     {
         size_t user_length;
@@ -3128,6 +3385,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
 
             wcscpy_s(inst->name, 256, cfg.name);
             wcscpy_s(inst->os_type, 32, cfg.os_type);
+            wcscpy_s(inst->linux_distro, 32, cfg.linux_distro);
             wcscpy_s(inst->vhdx_path, MAX_PATH, cfg.vhdx_path);
             wcscpy_s(inst->image_path, MAX_PATH, cfg.image_path);
             inst->ram_mb = cfg.ram_mb;
@@ -3235,6 +3493,7 @@ build_failed:
 
             wcscpy_s(inst->name, 256, cfg.name);
             wcscpy_s(inst->os_type, 32, cfg.os_type);
+            wcscpy_s(inst->linux_distro, 32, cfg.linux_distro);
             wcscpy_s(inst->vhdx_path, MAX_PATH, cfg.vhdx_path);
             /* image_path isn't used by Linux but copy it through anyway so
                vms.cfg round-trips cleanly (UI sends it as the version tag). */
@@ -3270,6 +3529,7 @@ build_failed:
                 return E_OUTOFMEMORY;
             }
             memcpy(&args->config, &cfg, sizeof(VmConfig));
+            if (cfg.ssh_deploy_key) wcscpy_s(args->ssh_pubkey, ARRAYSIZE(args->ssh_pubkey), ssh_pubkey);
             args->vm_unique_id = inst->unique_id;
             wcscpy_s(args->vhdx_dir, MAX_PATH, vhdx_dir);
 
@@ -3488,7 +3748,10 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         args->config.test_mode = inst->test_mode;
         wcscpy_s(args->config.admin_user, 128, inst->admin_user);
         args->config.ssh_enabled = inst->ssh_enabled;
-        wcscpy_s(args->config.resources_iso_path, MAX_PATH, inst->resources_iso_path);
+        if (!inst->install_complete) {
+            wcscpy_s(args->config.install_iso_path, MAX_PATH, inst->install_iso_path);
+            wcscpy_s(args->config.resources_iso_path, MAX_PATH, inst->resources_iso_path);
+        }
         inst->network_cleaned = FALSE;
         asb_log(L"Starting VM \"%s\" (background)...", inst->name);
         if (inst->start_thread) CloseHandle(inst->start_thread);
